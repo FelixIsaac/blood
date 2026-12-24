@@ -21,6 +21,9 @@ pub fn std.perf.steps() -> u64 = @intrinsic("steps");
 /// Monotonic clock in nanoseconds since boot (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on
 /// Linux, `QueryPerformanceCounter` on Windows), for timing spans; not wall-clock time
 /// (`std.time.wall_ns` is). Pauses while the system is asleep on macOS and Linux.
+///
+/// Always `0` on Wasm, `wasm32-wasip1` included: the runtime reads no clock there, so code that calls
+/// this still links. Time a span on Wasm with [[std.sys.Clock]], which says what to provide.
 pub fn std.perf.now_ns() -> u64 = @intrinsic("now_ns");
 
 /// Linux `perf_event_open(2)` constants (`PERF_ATTR_SIZE_VER0` = 64 bytes).
@@ -1508,7 +1511,9 @@ priv fn diff_sat_u64(end: u64, start: u64) -> u64 {
     if end >= start { end - start } else { 0u64 }
 }
 
-/// Measurements captured between `Span.begin` and `Span.end`.
+/// Measurements captured between `Span.begin` and `Span.end`. `elapsed_ns` is a difference of
+/// [[std.perf.now_ns]] readings, so it is always `0` on Wasm; allocations, heap bytes and buffer
+/// copies are counted there too.
 @derive(std.Eq, std.Show, Copy)
 pub struct std.perf.SpanDelta {
     elapsed_ns: u64,

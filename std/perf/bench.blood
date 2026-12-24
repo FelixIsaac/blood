@@ -33,6 +33,8 @@ pub fn std.perf.BenchConfig.default() -> std.perf.BenchConfig {
 }
 
 /// Summary statistics over timed benchmark batches (all rates in nanoseconds per iteration).
+/// Times are `0` on Wasm, where [[std.perf.now_ns]] always reads `0`; without `fixed_batch_iters`,
+/// calibration there grows every batch to `max_batch_iters`.
 @derive(std.Eq, std.Show, std.Json, Copy)
 pub struct std.perf.BenchStats {
     samples: u64,

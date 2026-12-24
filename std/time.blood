@@ -199,7 +199,7 @@ pub struct std.time.Timestamp {
 /// Wall-clock time now, in nanoseconds since 1970-01-01T00:00:00Z: `std.sys.Clock.wall().ns`.
 /// Wire `provide { std.sys.Clock.Live }` for the machine's clock (interpreter and native) or
 /// `std.sys.Clock.Fixed` in a test. It can jump; time a span with `std.sys.Clock` or
-/// `std.perf.now_ns`, which are monotonic.
+/// `std.perf.now_ns`, which are monotonic (on Wasm only `std.sys.Clock`: `now_ns` is always `0`).
 @inline
 pub fn std.time.wall_ns() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns

@@ -1501,3 +1501,75 @@ fn entry() -> u64 {
         assert dfr_status(std_files, bad_vw_st, "cb_bounds_vst.entry").starts_with("rej:view_escapes@")
     }
 }
+
+test "e2e: a block under a callback ceiling may lend a captured mut slice to a call that has only scalars beside it" {
+    provide { std.os.Libc } {
+        let std_src = """
+namespace std
+pub enum Option<T> { None, Some { value: T } }
+pub trait Copy {}
+pub trait Clone {}
+pub trait Discard {}
+namespace std.mem
+pub service Arena {}
+namespace std
+pub fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic("region_slice_new")
+"""
+        let std_files: Vec<(str, str)> = [("std.blood", std_src)]
+        // `with_val` stands in for `Mutex.with`: `v` is the locked value, dead once it returns.
+        let hdr = """
+@inline fn with_val<T, R>(move v: T, body: (mut T) -> R from { body }) -> R { body(mut v) }
+fn fill(mut out: [u64], v: u64) { out[0u64] = v; out[1u64] = v }
+fn put(mut out: [u64], at: u64, v: u64) { out[at] = v }
+"""
+        let ok_body = """
+fn direct(mut out: [u64], n: u64) { with_val(n, { mut v => fill(mut out, v) }) }
+fn computed(mut out: [u64], n: u64) { with_val(n, { mut v => put(mut out, 1u64, v + 1u64) }) }
+fn nested(mut out: [u64], n: u64) { with_val(n, { mut v => with_val(v, { mut w => fill(mut out, w) }) }) }
+fn entry() -> u64 {
+    let cells: [u64; 3] = [1u64, 1u64, 1u64]
+    direct(mut cells[0u64..2u64], 5u64)
+    let score = cells[0] * 100u64 + cells[1] * 10u64 + cells[2]
+    computed(mut cells[0u64..2u64], 6u64)
+    score = score * 10u64 + cells[1]
+    nested(mut cells[1u64..3u64], 8u64)
+    score * 10u64 + cells[2]
+}
+"""
+        let ok = dfr_status(std_files, "namespace lend_ok\n${hdr}\n${ok_body}", "lend_ok.entry")
+
+        // Each callee below repoints `out` and passes on its own, so only the ceiling stops the block
+        // from leaving a view of the locked value, or of a dead arena, in the caller's slice.
+        let cases: Vec<(str, str)> = [
+            // The locked value itself, by view: an array holds no reference but can be cut.
+            ("array", "fn aim(mut out: [u64], from: [u64; 2]) { out = from[0u64..2u64] }\nfn bad(mut out: [u64], n: u64) { with_val<[u64; 2], ()>([n, n], { mut v => aim(mut out, v) }) }"),
+            ("struct_array", "struct Row { xs: [u64; 2] }\nfn aim(mut out: [u64], r: Row) { out = r.xs[0u64..2u64] }\nfn bad(mut out: [u64], n: u64) { with_val(Row { xs: [n, n] }, { mut v => aim(mut out, v) }) }"),
+            ("slice", "fn aim(mut out: [u64], from: [u64]) { out = from }\nfn bad(mut out: [u64], n: u64) { with_val<[u64; 2], ()>([n, n], { mut v => aim(mut out, v[0u64..2u64]) }) }"),
+            ("mut_slice", "fn aim(mut out: [u64], mut from: [u64]) { out = from }\nfn bad(mut out: [u64], n: u64) { with_val<[u64; 2], ()>([n, n], { mut v => aim(mut out, mut v[0u64..2u64]) }) }"),
+            ("struct_slice", "struct Cut { xs: [u64] }\nfn aim(mut out: [u64], c: Cut) { out = c.xs }\nfn bad(mut out: [u64], n: u64) { with_val<[u64; 2], ()>([n, n], { mut v => aim(mut out, Cut { xs: v[0u64..2u64] }) }) }"),
+            // A second captured slice may already hold anything the caller can see.
+            ("two_captures", "fn aim(mut out: [u64], from: [u64]) { out = from }\nfn bad(mut out: [u64], other: [u64], n: u64) { with_val(n, { mut v => { let _ = v; aim(mut out, other) } }) }"),
+            // The reference comes from a call inside the argument list.
+            ("nested_call", "fn cut(from: [u64; 2]) -> [u64] { from[0u64..2u64] }\nfn aim(mut out: [u64], from: [u64]) { out = from }\nfn bad(mut out: [u64], n: u64) { with_val<[u64; 2], ()>([n, n], { mut v => aim(mut out, cut(v)) }) }"),
+            // A type parameter may stand for a reference, as an argument or as the element.
+            ("generic_arg", "fn aim<U>(mut out: [u64], _u: U) { out[0u64] = 1u64 }\nfn bad<U>(mut out: [u64], u: U, n: u64) { with_val(n, { mut v => { let _ = v; aim<U>(mut out, u) } }) }"),
+            ("generic_elem", "fn aim<U>(mut out: [U], _n: u64) {}\nfn bad<U>(mut out: [U], n: u64) { with_val(n, { mut v => aim<U>(mut out, v) }) }"),
+            ("view_elem", "fn aim(mut out: [view str], _n: u64) {}\nfn bad(mut out: [view str], n: u64) { with_val(n, { mut v => aim(mut out, v) }) }"),
+            // A callable brings what it captured, whether it is the callee or an argument.
+            ("callable_arg", "fn aim(mut out: [u64], f: () -> [u64]) { out = f() }\nfn bad(mut out: [u64], f: () -> [u64], n: u64) { with_val(n, { mut v => { let _ = v; aim(mut out, f) } }) }"),
+            ("callable_callee", "fn bad(mut out: [u64], f: (mut [u64], u64) -> (), n: u64) { with_val(n, { mut v => f(mut out, v) }) }"),
+            // The arena is no argument at all: only `needs` shows it.
+            ("arena", "fn aim(mut out: [u64], n: u64) needs { std.mem.Arena } { out = std.slice.new<u64>(1u64, n) }\nfn bad(mut out: [u64], n: u64) { with_val(n, { mut v => provide { std.mem.Arena } { aim(mut out, v) } }) }"),
+            // A trait op's body is chosen by evidence, which can carry a layer or an impl of its own.
+            ("trait_op", "trait Aim { fn aim(me: Self, mut out: [u64]) -> (); }\nimpl Aim for u64 { fn aim(me: Self, mut out: [u64]) -> () { out[0u64] = me } }\nfn bad(mut out: [u64], n: u64) { with_val(n, { mut v => Aim.aim(v, mut out) }) }"),
+            // Repointing in the block, by hand or through a result, was refused before and still is.
+            ("by_result", "fn pick(mut out: [u64], _n: u64) -> [u64] { out }\nfn bad(mut out: [u64], n: u64) { with_val(n, { mut v => { out = pick(mut out, v) } }) }"),
+        ]
+        let wrong = if ok == "ok:55178" { "" } else { "accepted: $ok\n" }
+        for (name, src) in cases {
+            let status = dfr_status(std_files, "namespace lend_bad\n${hdr}\n$src\n", "lend_bad.bad")
+            if !(status.starts_with("rej:block_expand@lend_bad.bad:") && status.contains("callback escape ceiling")) { wrong = "$wrong$name: $status\n" }
+        }
+        assert wrong == ""
+    }
+}

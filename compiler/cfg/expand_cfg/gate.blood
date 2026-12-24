@@ -242,6 +242,42 @@ priv fn x_use_is_writes_elements_only(body: Cfg, u: UseSite, site_id: UseId) -> 
     false
 }
 
+priv fn x_is_scalar_ty(x: XOut, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    ti < x.types.nodes.len() && x.types.nodes[ti] is .Unit | .Bool | .Int | .Float
+}
+
+/// Whether `u` (at `site_id`) lends a `mut` slice to a call that has no reference to leave in it.
+/// The callee may repoint the slice (`out = other`), so every place `other` could come from is
+/// ruled out: the elements hold no reference, the callee is a named function that takes no service
+/// and no evidence and is no intrinsic, and every other argument is a scalar. Holding no reference
+/// is not enough for an argument: a `Vec<f32>` holds none, yet the callee may cut a slice from it.
+priv fn x_use_is_scalar_fill_call(x: XOut, body: Cfg, u: UseSite, site_id: UseId) -> bool {
+    let ti = blood.Ordinal.index(body.place(u.place).ty)
+    if ti >= x.types.nodes.len() { return false }
+    let blood.TyNode.Slice { elem } = x.types.nodes[ti] else { return false }
+    if x_ty_has(x, XTyQuery.MayHoldRef, elem) { return false }
+    let oi = blood.Ordinal.index(u.op)
+    if oi >= body.ops.rows.len() { return false }
+    let Op.Call { callee: blood.Callee.Slot { slot }, args, evidence, .. } = body.ops.rows[oi] else { return false }
+    if evidence.len() != 0 || slot.to_u64() >= x.env.slot.len() { return false }
+    let row = x.env.slot[slot.to_u64()].to_u64()
+    if row >= x.env.sig_count() { return false }
+    let sig = x.env.sig_view(row)
+    let blood.SigNode.Fn { needs, intrinsic: Option.None, .. } = sig.node else { return false }
+    if needs.len() != 0 { return false }
+    let lent = false
+    for arg in args {
+        if arg is Arg.Site { site } && site == site_id { lent = true; continue }
+        let ty = match arg {
+            Arg.Site { site } => body.place(body.use_site(site).place).ty
+            Arg.Temp { temp } => body.temp_ty(temp)
+        }
+        if !x_is_scalar_ty(x, ty) { return false }
+    }
+    lent
+}
+
 /// Policy for `x_body_mutates`, preserving the three callers' exact write, move, and nested-closure
 /// rules without duplicating the op/use walk.
 @derive(Copy)
@@ -343,7 +379,12 @@ priv fn x_body_mutates(x: XOut, body: Cfg, target: blood.LocalId, mode: XMutQuer
         if p.root is Root.Local { local } && local == target {
             match u.how {
                 Use.Mut => match mode {
-                    XMutQuery.Has { q } => if !x_use_is_writes_elements_only(body, u, blood.Ordinal.of(ui)) && x_ty_has(x, q, p.ty) { return true }
+                    XMutQuery.Has { q } => {
+                        let site: UseId = blood.Ordinal.of(ui)
+                        let harmless = x_use_is_writes_elements_only(body, u, site)
+                            || (q is XTyQuery.MayHoldRef && x_use_is_scalar_fill_call(x, body, u, site))
+                        if !harmless && x_ty_has(x, q, p.ty) { return true }
+                    }
                     XMutQuery.Direct | XMutQuery.CaptureNeedsMut => return true
                 }
                 Use.Move => if check_move && x_mut_matches_ty(x, mode, p.ty) { return true }
@@ -361,8 +402,9 @@ priv fn x_body_mutates_local(x: XOut, body: Cfg, target: blood.LocalId, depth: u
 /// Whether `body` mutates `target` in a way that can write or transfer a value matching `q`.
 /// Unlike `x_body_mutates_local` on the root container type, projected element/field writes
 /// (`buf[i] = byte`, `writes_elements` intrinsics) evaluate `q` on the actual written place or
-/// element type (`u8`), while root rebinds (`buf = other`, `steps.len() == 0`), non-element-only
-/// `Use.Mut` passes, and writes to reference-bearing elements still evaluate on the full type.
+/// element type (`u8`), while root rebinds (`buf = other`, `steps.len() == 0`), `Use.Mut` passes
+/// that are neither element-only nor `x_use_is_scalar_fill_call`, and writes to reference-bearing
+/// elements still evaluate on the full type.
 priv fn x_body_mutates_local_has(x: XOut, body: Cfg, target: blood.LocalId, q: XTyQuery, depth: u64) -> bool {
     x_body_mutates(x, body, target, XMutQuery.Has { q }, depth)
 }

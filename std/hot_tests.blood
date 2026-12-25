@@ -2262,6 +2262,27 @@ test "scoped borrows keep linear ?Discard handles BUSY and return nested try_box
     assert hot_debug_slot_state(shared) == 0u64
 }
 
+priv struct HotLent { rows: Vec<str>, n: u64 }
+priv fn hot_lent_place(s: HotLent) -> u64 = @intrinsic("atomic_addr")
+@inline(never)
+priv fn hot_lent_addr(s: HotLent) -> u64 { hot_lent_place(s) }
+
+test "read-only scoped borrows lend the value where it lies in the cell, and leave it there" {
+    if std.perf.steps() != 0u64 { return }
+    let h = box_new<HotLent>(HotLent { rows: ["kept"], n: 7u64 })
+    let at = hot_debug_cell_ptr(h) + hot_off_for(std.mem.align_of<HotLent>())
+    assert with_box<HotLent, bool>(h, |s: HotLent| -> bool { hot_lent_addr(s) == at && s.n == 7u64 && s.rows == ["kept"] })
+    assert try_with_box<HotLent, bool>(h, |s: HotLent| -> bool { hot_lent_addr(s) == at && s.n == 7u64 && s.rows == ["kept"] })
+        is Option.Some(true)
+    // A block may hand out what it owns: the clone outlives the borrow, and the box keeps its own.
+    let rows = with_box<HotLent, Vec<str>>(h, |s: HotLent| -> Vec<str> { s.rows.clone() })
+    let row = try_with_box<HotLent, str>(h, |s: HotLent| -> str { s.rows[0].clone() })
+    assert rows == ["kept"] && row is Option.Some("kept")
+    assert hot_debug_slot_state(h) == 1u64
+    let out = box_into_inner<HotLent>(h)
+    assert out.n == 7u64 && out.rows == ["kept"]
+}
+
 fn hot_corrupt_gen_in_with_box(h: u64, ptr: u64, bad_gen: u64) -> u64 {
     with_box<u64, u64>(h, |v: u64| -> u64 {
         if hot_debug_slot_state(h) == 3u64 {

@@ -448,24 +448,23 @@ priv fn box_lease<T: std.Storable + ?Discard>(raw: u64) -> (BoxLease<T>, T) {
     (BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value)
 }
 
-/// Scoped counterpart to [[box_lease]]: when `depth != 0`, runs the `IDLE -> BUSY` CAS and links
-/// the caller-frame [[HotLeaseUnwindNode]] at `node_a` inside the step-uncounted
-/// [[std.rt.hot_slot_claim_and_link]] boundary so no step-budget trap can strand a newly claimed
-/// slot `BUSY`. `node_a` must stay live until `defer box_restore_checked` finishes.
+/// Claims `raw` for a scoped borrow and leaves `T` in its cell: when `depth != 0`, runs the
+/// `IDLE -> BUSY` CAS and links the caller-frame [[HotLeaseUnwindNode]] at `node_a` inside the
+/// step-uncounted [[std.rt.hot_slot_claim_and_link]] boundary so no step-budget trap can strand a
+/// newly claimed slot `BUSY`. `node_a` must stay live until the borrow's `defer` finishes.
 @inline @overflow(wrap)
-priv fn box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> (BoxLease<T>, T, u64) {
+priv fn box_claim_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> (BoxLease<T>, u64) {
     let align = std.mem.align_of<T>()
     let off = hot_off_for(align)
     let (tag_lo, tag_hi) = tag
     let (ptr, entry, tok) = std.rt.hot_slot_lease_idle_scoped(raw, off, std.mem.size_of<T>(), align, tag_lo, tag_hi, node_a, depth)
     hot_check(ptr > std.rt.HOT_CLAIM_BUSY)
-    let value: T = std.rt.cell_load_at<T>(ptr + off)
-    (BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value, tok)
+    (BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, tok)
 }
 
-/// Non-trapping scoped counterpart to [[box_lease_scoped]].
+/// Non-trapping counterpart to [[box_claim_scoped]].
 @inline @overflow(wrap)
-priv fn try_box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> BoxClaim<(BoxLease<T>, T, u64)> {
+priv fn try_box_claim_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> BoxClaim<(BoxLease<T>, u64)> {
     let align = std.mem.align_of<T>()
     let off = hot_off_for(align)
     let (tag_lo, tag_hi) = tag
@@ -473,9 +472,38 @@ priv fn try_box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, 
     if ptr <= std.rt.HOT_CLAIM_BUSY {
         return if ptr == std.rt.HOT_CLAIM_BUSY { .Busy } else { .Invalid }
     }
-    let value: T = std.rt.cell_load_at<T>(ptr + off)
-    .Claimed((BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value, tok))
+    .Claimed((BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, tok))
 }
+
+/// [[box_claim_scoped]], then `T` moved out of its cell. Pair with `defer box_restore_checked`.
+@inline @overflow(wrap)
+priv fn box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> (BoxLease<T>, T, u64) {
+    let (lease, tok): (BoxLease<T>, u64) = box_claim_scoped<T>(raw, node_a, depth, tag)
+    let value: T = std.rt.cell_load_at<T>(lease.ptr + hot_off_for(std.mem.align_of<T>()))
+    (move lease, move value, tok)
+}
+
+/// Non-trapping counterpart to [[box_lease_scoped]].
+@inline @overflow(wrap)
+priv fn try_box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> BoxClaim<(BoxLease<T>, T, u64)> {
+    match try_box_claim_scoped<T>(raw, node_a, depth, tag) {
+        .Claimed(pair) => {
+            let (lease, tok) = move pair
+            let value: T = std.rt.cell_load_at<T>(lease.ptr + hot_off_for(std.mem.align_of<T>()))
+            .Claimed((move lease, move value, tok))
+        },
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+    }
+}
+
+/// A payload cell read as a one-field record, as `Shared.with` reads its own under the VM.
+@derive(Copy)
+priv struct BoxCell<T> { inner: T }
+
+/// The payload at `addr`, lent where it lies: never copied, moved out or dropped. The caller keeps
+/// the slot `BUSY` while the view lives, so nothing else can move, write or free the value.
+priv fn box_cell_at<T: ?Discard>(addr: u64) -> view BoxCell<T> = @intrinsic("cell_load_at")
 
 /// Validates an active `BUSY` lease and its 32-byte cell header before storing `value`, unlinking
 /// [[TLS_HELD_HOT_LEASE]] back to `tok` (when `tok != HOT_LEASE_UNWIND_SKIP`), and publishing
@@ -491,6 +519,21 @@ priv fn box_restore_checked<T: std.Storable + ?Discard>(raw: u64, move lease: Bo
     let off = hot_off_for(align)
     hot_check(std.rt.hot_slot_leased_ok(raw, entry, ptr, gen, off, size, align, tag))
     std.rt.cell_store_at<T>(ptr + off, move value)
+    box_publish_scoped(entry, gen, tok)
+}
+
+/// [[box_restore_checked]] for a borrow that left `T` in its cell: the same checks, no store.
+@overflow(trap)
+priv fn box_release_checked<T: std.Storable + ?Discard>(raw: u64, move lease: BoxLease<T>, tok: u64, tag: (u64, u64)) {
+    let BoxLease { entry, ptr, gen, .. } = move lease
+    let align = std.mem.align_of<T>()
+    hot_check(std.rt.hot_slot_leased_ok(raw, entry, ptr, gen, hot_off_for(align), std.mem.size_of<T>(), align, tag))
+    box_publish_scoped(entry, gen, tok)
+}
+
+/// Ends a checked scoped borrow: unlinks its unwind node when it has one, and publishes `IDLE`.
+@inline
+priv fn box_publish_scoped(entry: u64, gen: u64, tok: u64) {
     if tok != HOT_LEASE_UNWIND_SKIP {
         std.rt.hot_slot_unclaim_and_unlink(entry, gen, tok)
     } else {
@@ -498,7 +541,7 @@ priv fn box_restore_checked<T: std.Storable + ?Discard>(raw: u64, move lease: Bo
     }
 }
 
-/// One scoped hot-box borrow whose `T` is currently moved out under a `BUSY` lease:
+/// One scoped hot-box borrow whose `T` is currently lent or moved out under a `BUSY` lease:
 /// `{ prev, entry, expected_word, taken_word, depth }`, read by `@__blood_hot_unwind` at those
 /// exact five offsets when an `@export` trap `_longjmp`s past the skipped `defer`s. Lives on the
 /// borrowing frame's stack (zero allocation) and is linked into [[TLS_HELD_HOT_LEASE]] only when
@@ -516,9 +559,9 @@ priv struct HotLeaseUnwindNode {
 @inline priv fn hot_lease_unwind_node_addr(node: HotLeaseUnwindNode) -> u64 = @intrinsic("atomic_addr");
 
 /// Zeroed stack-slot [[HotLeaseUnwindNode]]. Declare it in the borrow's scope before claiming so
-/// its address stays live until `defer box_restore_checked(..., tok, tag)` completes; take its address
-/// and link it only when [[hot_lease_unwind_depth]] is non-zero, keeping the `depth == 0` fast
-/// path off [[TLS_HELD_HOT_LEASE]].
+/// its address stays live until the borrow's `defer` completes; take its address and link it only
+/// when [[hot_lease_unwind_depth]] is non-zero, keeping the `depth == 0` fast path off
+/// [[TLS_HELD_HOT_LEASE]].
 @inline
 priv fn hot_lease_unwind_blank() -> HotLeaseUnwindNode {
     HotLeaseUnwindNode { prev: 0u64, entry: 0u64, expected_word: 0u64, taken_word: 0u64, depth: 0u64 }
@@ -530,13 +573,13 @@ priv fn hot_lease_unwind_depth() -> u64 {
     if std.perf.steps() == 0u64 { std.rt.tls_get(std.sync.TLS_EXPORT_DEPTH) } else { 0u64 }
 }
 
-/// Checked read-only scoped borrow: moves `T` out, lends an immutable view of `T` to `f`, and
-/// restores `T` on every exit (including early return or failure). Keeps the slot `BUSY` via a
-/// linear lease so even a same-thread `box_put`/`try_box_put` cannot replace the value or return
-/// the slot to `IDLE` while `f` runs, re-validates the leased slot and cell header before storing
-/// or publishing `IDLE` (trapping via [[hot_check]] if either changed), and inside an `@export`
-/// frame links a stack [[HotLeaseUnwindNode]] on [[TLS_HELD_HOT_LEASE]] atomically with the claim
-/// (and unlinks it right before publishing `IDLE`) so a trapped callback transitions
+/// Checked read-only scoped borrow: lends `f` an immutable view of `T` where it lies in its cell,
+/// without moving it out and back. Keeps the slot `BUSY` via a linear lease so even a same-thread
+/// `box_put`/`try_box_put` cannot replace the value or return the slot to `IDLE` while `f` runs,
+/// re-validates the leased slot and cell header on every exit (including early return or failure)
+/// before publishing `IDLE` (trapping via [[hot_check]] if either changed), and inside an
+/// `@export` frame links a stack [[HotLeaseUnwindNode]] on [[TLS_HELD_HOT_LEASE]] atomically with
+/// the claim (and unlinks it right before publishing `IDLE`) so a trapped callback transitions
 /// `BUSY -> TAKEN` (owned by this thread) instead of stranding the slot `BUSY`.
 @inline
 pub fn with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| -> R from { f }) -> R {
@@ -544,9 +587,10 @@ pub fn with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| -> R f
     let depth = hot_lease_unwind_depth()
     let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
     let tag = hot_box_tag<T>()
-    let (lease, value, tok): (BoxLease<T>, T, u64) = box_lease_scoped<T>(raw, node_a, depth, tag)
-    defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
-    f(value)
+    let (lease, tok): (BoxLease<T>, u64) = box_claim_scoped<T>(raw, node_a, depth, tag)
+    let cell: view BoxCell<T> = box_cell_at<T>(lease.ptr + hot_off_for(std.mem.align_of<T>()))
+    defer box_release_checked<T>(raw, move lease, tok, tag)
+    f(cell.inner)
 }
 
 /// Checked mutable scoped borrow: moves `T` out, hands `mut T` to `f`, and restores `T` on every
@@ -556,7 +600,9 @@ pub fn with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| -> R f
 /// (trapping via [[hot_check]] if either changed), and inside an `@export` frame links a stack
 /// [[HotLeaseUnwindNode]] on [[TLS_HELD_HOT_LEASE]] atomically with the claim (and unlinks it
 /// right before publishing `IDLE`) so a trapped callback transitions `BUSY -> TAKEN` (owned by
-/// this thread) instead of stranding the slot `BUSY`.
+/// this thread) instead of stranding the slot `BUSY`. Unlike [[with_box]], every call copies
+/// `size_of<T>()` bytes out through this frame's stack and back: keep large state as a
+/// `std.Box<T>` in the handle, so that only its pointer moves.
 @inline
 pub fn with_box_mut<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |mut T| -> R from { f }) -> R {
     let node = hot_lease_unwind_blank()
@@ -577,11 +623,12 @@ pub fn try_with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| ->
     let depth = hot_lease_unwind_depth()
     let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
     let tag = hot_box_tag<T>()
-    match try_box_lease_scoped<T>(raw, node_a, depth, tag) {
-        .Claimed(triple) => {
-            let (lease, value, tok) = move triple
-            defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
-            Option<R>.Some(f(value))
+    match try_box_claim_scoped<T>(raw, node_a, depth, tag) {
+        .Claimed(pair) => {
+            let (lease, tok) = move pair
+            let cell: view BoxCell<T> = box_cell_at<T>(lease.ptr + hot_off_for(std.mem.align_of<T>()))
+            defer box_release_checked<T>(raw, move lease, tok, tag)
+            Option<R>.Some(f(cell.inner))
         },
         .Invalid => Option<R>.None,
         .Busy => Option<R>.None,

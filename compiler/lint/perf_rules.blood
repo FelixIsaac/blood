@@ -185,6 +185,10 @@ priv struct PerfIndex {
     priv copy_owner_ready: bool = false
     priv copy_owner_spans: Set<u32>
     priv open_dot: Map<u32, str>
+    /// Calls to `std.Vec.len` and `std.Vec.push` that `call_try_container_intrinsic` lowered to
+    /// buffer intrinsics, so no call slot names them.
+    priv vec_len_spans: Set<u32> = Set.new<u32>()
+    priv vec_push_spans: Set<u32> = Set.new<u32>()
 }
 
 priv fn perf_index(subject: LintSubject) -> PerfIndex {
@@ -195,7 +199,12 @@ priv fn perf_index(subject: LintSubject) -> PerfIndex {
     perf_index_cfg(subject, c.def, c.cfg, mut resolved_names, 0u64)
     for op in c.ops { perf_index_cfg(subject, c.def, op, mut resolved_names, 0u64) }
     if c.step_cfg is Option.Some(sc) { perf_index_cfg(subject, c.def, sc, mut resolved_names, 0u64) }
-    PerfIndex { resolved_names, copy_owner_spans, open_dot }
+    let vec_len_spans = Set.new<u32>()
+    let vec_push_spans = Set.new<u32>()
+    id_index_vec_intr_cfg(subject, c.cfg, mut vec_len_spans, mut vec_push_spans, 0u64)
+    for op in c.ops { id_index_vec_intr_cfg(subject, op, mut vec_len_spans, mut vec_push_spans, 0u64) }
+    if c.step_cfg is Option.Some(sc) { id_index_vec_intr_cfg(subject, sc, mut vec_len_spans, mut vec_push_spans, 0u64) }
+    PerfIndex { resolved_names, copy_owner_spans, open_dot, vec_len_spans, vec_push_spans }
 }
 
 priv fn perf_record_resolved_slot(subject: LintSubject, sp: u32, slot: u16, mut resolved_names: Map<u32, str>) -> bool {
@@ -609,6 +618,7 @@ priv fn perf_safe_buf_dot_call(
     let recv = args[0].value
     if recv.id >= subject.def.exprs.len() { return false }
     if !(subject.def.exprs[recv.id] is std.meta.ExprNode.Local { name: n } && n == name) { return false }
+    if buf_kind is .Vec && ((dot == "len" && idx.vec_len_spans.contains(eid)) || (dot == "push" && idx.vec_push_spans.contains(eid))) { return true }
     let base: view str = perf_call_base_view(subject, idx, eid, callee)
     perf_joined_is_buf_member(base, buf_kind, dot)
 }
@@ -786,7 +796,7 @@ priv fn perf_walk(
             if loop_depth > 0u64 && check_loop {
                 if fresh_buffer_constructor(subject, idx, value, 0u64) is Option.Some(made) {
                     let allocates = if made.needs_growth { buffer_grown_in_loop(subject, idx, body, name, made.kind) } else { true }
-                    if allocates && !local_escapes_in(subject, idx, body, name, made.kind, mut budget) {
+                    if allocates && !perf_runs_once(subject.def.exprs, body, loop_depth) && !local_escapes_in(subject, idx, body, name, made.kind, mut budget) {
                         flag_finding(mut out, RuleId.LoopTransientBuffer, subject.def_name, blood.Site.Expr { id: eid },
                             "`${made.name}` allocates a fresh heap buffer on every loop iteration and never escapes it",
                             "allocate one buffer before the loop and clear or refill it in place each iteration")
@@ -955,6 +965,28 @@ priv fn wrap_scan_cfg(subject: LintSubject, g: blood.cfg.Cfg, caller: str, mut s
         let closure = g.closures.rows[ci]
         wrap_scan_cfg(subject, closure.body, caller, mut seen, mut out, depth + 1u64)
     }
+}
+
+/// Whether every path through `body` leaves all `loop_depth` enclosing loops, so a buffer bound
+/// just before it is allocated at most once. `break` leaves only the innermost loop.
+priv fn perf_runs_once(exprs: Vec<std.meta.ExprNode>, body: std.meta.Expr, loop_depth: u64) -> bool {
+    if !efc_always_exits(exprs, body, 0u64) { return false }
+    let stack: Vec<u32> = [body.id.to_u32()]
+    let seen = Set.new<u32>()
+    while stack.len() != 0u64 {
+        let id: u32 = stack.pop() ?? break
+        if id.to_u64() >= exprs.len() { return false }
+        if !seen.insert(id) { continue }
+        match exprs[id.to_u64()] {
+            // A nested loop owns the `break` and `continue` in its body, but not in its `else`.
+            std.meta.ExprNode.For { each } => if each.else_body is .Some(eb) { stack.push(eb.id.to_u32()) }
+            std.meta.ExprNode.TailLoop { .. } => ()
+            std.meta.ExprNode.Recur { .. } => return false
+            std.meta.ExprNode.Break { .. } if loop_depth > 1u64 => return false
+            node => push_expr_children(node, mut stack)
+        }
+    }
+    true
 }
 
 priv fn local_escapes_in(subject: LintSubject, idx: PerfIndex, body: std.meta.Expr, name: str, kind: PerfBufKind, mut budget: u64) -> bool {

@@ -133,6 +133,49 @@ test "loop_transient_buffer: canonical Vec and Bytes heap buffers in loops fire"
     assert perf_draft_count(bytes_grown, PERF_PROBE, RuleId.LoopTransientBuffer)? == 1
 }
 
+test "loop_transient_buffer: Vec.len and Vec.push lowered to buffer intrinsics still fire" {
+    let base = """
+namespace std;
+pub struct std.Vec<T> { items: buf<T> }
+pub fn std.buf.new<T>() -> buf<T> = @intrinsic("buf_new");
+pub fn std.buf.len<T>(b: buf<T>) -> u64 = @intrinsic("buf_len");
+pub fn std.buf.push<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push");
+pub fn std.Vec.with_capacity<T>(cap: u64) -> std.Vec<T> { std.Vec<T> { items: std.buf.new<T>() } }
+pub fn std.Vec.len<T>(v: std.Vec<T>) -> u64 { v.items.len() }
+pub fn std.Vec.push<T>(mut v: std.Vec<T>, move x: T) { v.items.push(move x) }
+namespace demo;
+"""
+    for (use_buf, want, found) in [
+        ("total = total + buf.len()", blood.intrinsics.IntrinsicId.BufLen, 1u64),
+        ("buf.push(i)", blood.intrinsics.IntrinsicId.BufPush, 1u64),
+        ("buf.push(i); kept.push(buf)", blood.intrinsics.IntrinsicId.BufPush, 0u64),
+    ] {
+        let src = "${base}fn probe(n: u64, mut kept: std.Vec<std.Vec<u64>>) -> u64 { let total: u64 = 0; for i in 0u64..n { let buf = std.Vec.with_capacity<u64>(8); $use_buf }; total }\n"
+        let sub = id_std_open_draft_subject(src, 7)?
+        let .Some(c) = sub.checked else { assert false; return }
+        assert id_checked_has_intr(c, want)
+        assert LintReport.count_rule(lint(sub, LintConfig.empty()), RuleId.LoopTransientBuffer) == found
+    }
+}
+
+test "loop_transient_buffer: a buffer built only on the way out of the loop stays quiet" {
+    let make = "let buf: std.Vec<u64> = std.Vec.with_capacity<u64>(8);"
+    for (body, want) in [
+        ("if i == 3u64 { $make return buf.len() };", 0u64),
+        ("if i == 3u64 { $make break () };", 0u64),
+        ("if i == 3u64 { $make for j: u64 in 0..i { if j == 1u64 { continue () }; buf.push(j) }; return buf.len() };", 0u64),
+        // `continue`, or a `break` out of an inner loop only, comes back to the allocation.
+        ("if i != 3u64 { $make total = total + buf.len(); continue () };", 1u64),
+        ("$make if buf.len() == i { continue () }; return buf.len();", 1u64),
+        ("$make for j: u64 in 0..buf.len() { break () } else { continue () }; return buf.len();", 1u64),
+        ("for j: u64 in 0..i { $make total = total + buf.len(); break () };", 1u64),
+        ("for j: u64 in 0..i { $make return buf.len() };", 0u64),
+    ] {
+        let src = "${PERF_STD_SRC}fn probe(n: u64) -> u64 { let total: u64 = 0; for i: u64 in 0..n { $body }; total }\n"
+        assert perf_draft_count(src, PERF_PROBE, RuleId.LoopTransientBuffer)? == want
+    }
+}
+
 test "loop_transient_buffer: empty constructors without loop growth, zero capacity and non-canonical types stay quiet" {
     let empty_vec = "${PERF_STD_SRC}fn probe(n: u64) -> u64 {\n    let total: u64 = 0;\n    for i: u64 in 0..n {\n        let buf: std.Vec<u64> = std.Vec.new<u64>();\n        total = total + buf.len() + i;\n    };\n    total\n}\n"
     assert perf_draft_count(empty_vec, PERF_PROBE, RuleId.LoopTransientBuffer)? == 0
